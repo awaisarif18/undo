@@ -1,0 +1,9 @@
+# Demo shop database with fake data: docker compose up -d
+services:
+  shop:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: demo
+      POSTGRES_DB: shop
+    ports: ["127.0.0.1:5433:5432"]
+    volumes: ["./demo/shop.sql:/docker-entrypoint-initdb.d/shop.sql:ro"]

@@ -1,0 +1,12 @@
+{
+  "servers": {
+    "undo": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "--directory", "${workspaceFolder}", "python", "-m", "undo.server"],
+      "env": {
+        "UNDO_DATABASE_URL": "postgresql://postgres:demo@127.0.0.1:5433/shop"
+      }
+    }
+  }
+}
