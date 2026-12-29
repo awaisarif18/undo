@@ -13,7 +13,7 @@ from undo.measure import rehearse, run_and_measure, summary
 from undo.sandbox import UndoError, copy_of
 from undo.vault import lock_in_vault
 
-BACKUPS = Path(__file__).parent.parent / ".undo" / "backups"
+BACKUPS = Path.home() / ".undo" / "backups"
 
 mcp = MCPServer("Undo", instructions=(
     "Use Undo for every change to the user's Postgres database. Rehearse first, explain the report"
@@ -100,5 +100,9 @@ def apply_change(rehearsal_id: str) -> str:
     return f"SAVED. The live result matched the rehearsal exactly.\n{summary(effect)}\n{backup}"
 
 
-if __name__ == "__main__":
+def main() -> None:
     mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

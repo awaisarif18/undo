@@ -8,32 +8,63 @@ A safety net for AI agents that change real databases. Undo is an MCP server tha
 
 Works with Postgres databases up to 1 GB.
 
+## Install
+
+You need [Docker](https://www.docker.com/) (running), [uv](https://docs.astral.sh/uv/) and [Git](https://git-scm.com/).
+
+**Claude Code:** put your database address in this command and run it:
+
+```powershell
+claude mcp add undo --scope user --env UNDO_DATABASE_URL=postgresql://USER:PASSWORD@HOST:5432/DATABASE -- uvx --from git+https://github.com/awaisarif18/undo undo-mcp
+```
+
+**Cursor and most other apps:** add this to the app's MCP settings. VS Code uses `"servers"` instead of `"mcpServers"`.
+
+```json
+{
+  "mcpServers": {
+    "undo": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/awaisarif18/undo", "undo-mcp"],
+      "env": { "UNDO_DATABASE_URL": "postgresql://USER:PASSWORD@HOST:5432/DATABASE" }
+    }
+  }
+}
+```
+
+The address contains your password, so keep it out of Git. The first start and the first rehearsal are slower because they
+download what they need. To update later, run `uvx --refresh --from git+https://github.com/awaisarif18/undo undo-mcp`, then
+press Ctrl+C.
+
+Tested on Windows. On Linux, a database on the same computer may need to accept connections from Docker.
+
 ## Try it with the demo shop
 
-You need Docker (running) and [uv](https://docs.astral.sh/uv/).
+Try Undo here before using a real database:
 
 ```powershell
-docker compose up -d
+git clone https://github.com/awaisarif18/undo.git
 ```
 
 ```powershell
-claude mcp add undo --scope user --env UNDO_DATABASE_URL=postgresql://postgres:demo@127.0.0.1:5433/shop -- uv run --directory "C:\path\to\undo" python -m undo.server
+docker compose --project-directory undo up -d
 ```
 
-**VS Code with GitHub Copilot** needs no command: open this folder and VS Code reads `.vscode/mcp.json`. Allow the `undo`
-tools when it asks. That file holds only the demo password. Never put a real one in it.
+The shop's address is `postgresql://postgres:demo@127.0.0.1:5433/shop`. Use it in the install command above. In VS Code, you can
+instead open the `undo` folder and allow the `undo` tools: `.vscode/mcp.json` is already set up. That file holds only the demo
+password. Never put a real one in it.
 
 Start a new chat and ask: *"Clean up inactive users in my shop database."*
 
-To reset the demo, run `docker compose down -v`, then start it again.
+To reset the demo, run `docker compose down -v` in the `undo` folder, then start it again.
 
 ## Restore a backup
 
-Each successful rehearsal saves a backup in `.undo/backups/<rehearsal ID>.dump`. It has already been restored once, so
+Each successful rehearsal saves a backup in `.undo/backups/<rehearsal ID>.dump` in your user folder. It has already been restored once, so
 you know it works. Restore into a **new** database, never over the live one. For the demo shop:
 
 ```powershell
-docker compose cp .undo/backups/REHEARSAL_ID.dump shop:/tmp/backup.dump
+docker compose cp "$HOME/.undo/backups/REHEARSAL_ID.dump" shop:/tmp/backup.dump
 ```
 
 ```powershell
