@@ -27,31 +27,40 @@ Steps 2 and 3 use the optional [AWS vault](aws/README.md).
 
 You need [Docker](https://www.docker.com/) (running), [uv](https://docs.astral.sh/uv/) and [Git](https://git-scm.com/).
 
-**Claude Code:** put your database address in this command and run it:
+**1. Set up your database.** Pick a short name, such as `shop`:
 
 ```powershell
-claude mcp add undo --scope user --env UNDO_DATABASE_URL=postgresql://USER:PASSWORD@HOST:5432/DATABASE -- uvx --from git+https://github.com/awaisarif18/undo undo-mcp
+uvx --from git+https://github.com/awaisarif18/undo undo-mcp add shop
 ```
 
-**Cursor and most other apps:** add this to the app's MCP settings. VS Code uses `"servers"` instead of `"mcpServers"`.
+It asks for the database address and a passphrase. Undo encrypts the address with that passphrase, and uses a separate
+read-only login for rehearsals and backups. **The passphrase can't be recovered.** If you forget it, run `add` again.
+
+**2. Connect your AI app.** There are no passwords in this step. For Claude Code:
+
+```powershell
+claude mcp add undo --scope user -- uvx --from git+https://github.com/awaisarif18/undo undo-mcp
+```
+
+For Cursor and most other apps, add this to the MCP settings. VS Code uses `"servers"` instead of `"mcpServers"`.
 
 ```json
 {
   "mcpServers": {
     "undo": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/awaisarif18/undo", "undo-mcp"],
-      "env": { "UNDO_DATABASE_URL": "postgresql://USER:PASSWORD@HOST:5432/DATABASE" }
+      "args": ["--from", "git+https://github.com/awaisarif18/undo", "undo-mcp"]
     }
   }
 }
 ```
 
-The address contains your password, so keep it out of Git. The first start and the first rehearsal are slower because they
-download what they need. To update later, run `uvx --refresh --from git+https://github.com/awaisarif18/undo undo-mcp`, then
-press Ctrl+C.
+The first start and the first rehearsal are slower because they download what they need. To update later, run
+`uvx --refresh --from git+https://github.com/awaisarif18/undo undo-mcp --help`.
 
 Tested on Windows. On Linux, a database on the same computer may need to accept connections from Docker.
+
+**Don't give your AI the powerful database password anywhere else.** If it needs to look at data, give it a read-only login.
 
 ## Try it with the demo shop
 
@@ -65,32 +74,59 @@ git clone https://github.com/awaisarif18/undo.git
 docker compose --project-directory undo up -d
 ```
 
-The shop's address is `postgresql://postgres:demo@127.0.0.1:5433/shop`. Use it in the install command above. In VS Code, you can
-instead open the `undo` folder and allow the `undo` tools: `.vscode/mcp.json` is already set up. That file holds only the demo
-password. Never put a real one in it.
+The shop's address is `postgresql://postgres:demo@127.0.0.1:5433/shop`. Use it when `undo-mcp add` asks.
+
+For a quick look without a passphrase, open the `undo` folder in VS Code and allow the `undo` tools. `.vscode/mcp.json` is
+already set up using `UNDO_DATABASE_URL`. That is only for the demo: never put a real password in it.
 
 Start a new chat and ask: *"Clean up inactive users in my shop database."*
 
 To reset the demo, run `docker compose down -v` in the `undo` folder, then start it again.
 
-## Restore a backup
+## Get data back
 
-Each successful rehearsal saves a backup in `.undo/backups/<rehearsal ID>.dump` in your user folder. It has already been restored once, so
-you know it works. Restore into a **new** database, never over the live one. For the demo shop:
+Each successful rehearsal saves a backup that has already been restored once, so you know it works. Ask your AI:
+
+- *"Put back the users we just deleted."* It rehearses adding the missing rows, keeps newer data, and asks you to approve.
+- *"Recover the whole backup."* After you approve, it goes into a **new** database. The live one isn't touched.
+
+Putting rows back needs tables with a primary key, handles up to 100,000 rows, and doesn't reverse edits to rows that still
+exist. For those, recover the whole backup and copy what you need.
+
+To restore a backup file yourself, for example one downloaded from AWS:
 
 ```powershell
-docker compose cp "$HOME/.undo/backups/REHEARSAL_ID.dump" shop:/tmp/backup.dump
+uvx --from git+https://github.com/awaisarif18/undo undo-mcp recover backup.dump --database shop
 ```
+
+Only restore files you made. A backup file can run its own SQL.
+
+## See what happened
 
 ```powershell
-docker compose exec shop createdb -U postgres recovered
+uvx --from git+https://github.com/awaisarif18/undo undo-mcp dashboard
 ```
 
-```powershell
-docker compose exec shop pg_restore -U postgres --no-owner -d recovered /tmp/backup.dump
+This opens a page with your databases, backups and history. Everything is kept in the `.undo` folder in your user folder.
+Backups contain your real data and are never deleted automatically, so remove old ones yourself.
+
+## Settings
+
+Edit `.undo/databases.json` to add these to a database:
+
+```json
+"tolerance_percent": 0,
+"warnings": [
+  {
+    "message": "Recent customers affected",
+    "table": "public.users",
+    "where": "id IN (SELECT user_id FROM orders WHERE created_at > now() - interval '30 days')"
+  }
+]
 ```
 
-Backups contain your real data and are never deleted automatically. Remove old ones yourself.
+- **`warnings`** mark a change as high risk if it edits or deletes matching rows. The table needs a primary key.
+- **`tolerance_percent`** lets row counts differ slightly from the rehearsal, for busy databases. 0 means an exact match.
 
 ## Locked backups in AWS (optional)
 
@@ -105,12 +141,16 @@ uv run pytest
 
 ## Limits
 
-- **Approval on the same computer isn't a hard wall.** An agent that can run commands runs as you, so it could find the
-  database password and skip Undo. This version protects against mistakes, not a determined agent.
+- **The passphrase stops an AI from finding the powerful password.** An AI that can run commands as you could still tamper with
+  Undo, imitate its approval page, or read data with the read-only login. Only a separate computer or user account prevents
+  that.
+- With `UNDO_DATABASE_URL` there is no passphrase, and the password is in plain text. Use it only for the demo.
 - Without the AWS vault, backups are ordinary files that can be deleted. Permissions (`GRANT`) aren't included in them.
-- Matching compares row counts and structure, not every row. On a busy table, changes may be cancelled often.
+- Matching compares row counts and structure, not every row.
 - Undo can't see changes to permissions. If that is all the SQL does, the report says it saw no effect.
 - Reports hide text but show numbers, so numeric private data (such as salaries) reaches the AI.
+- History hides quoted text in SQL, but keeps the AI's reason as written. Anyone using your account can edit it.
+- Rehearsal copies can't reach the internet. On Linux, they may still reach services on the same computer.
 - Databases using extensions missing from the standard Postgres image can't be rehearsed.
 - Sequence numbers and outside effects, such as emails, can't be undone.
 - Restarting your AI app cancels pending approvals. Rehearse again.

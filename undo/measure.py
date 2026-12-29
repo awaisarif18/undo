@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 import psycopg
 from psycopg import sql
 
+from undo.sandbox import UndoError
+
 OURS = r"n.nspname !~ '^pg_' AND n.nspname NOT IN ('information_schema', 'undo_before')"
 
 TABLES = f"""
@@ -87,7 +89,18 @@ def run_and_measure(conn: psycopg.Connection, change: str) -> Effect:
     )
 
 
-def rehearse(copy: str, change: str) -> tuple[Effect, str]:
+def close_enough(expected: Effect, actual: Effect, percent: float) -> bool:
+    """Structure must match exactly. Row counts may differ by `percent` of the expected count (0 means exactly)."""
+    if (expected.added, expected.removed, expected.changed) != (actual.added, actual.removed, actual.changed):
+        return False
+    return all(
+        abs(want - got) * 100 <= want * percent
+        for table in expected.rows.keys() | actual.rows.keys()
+        for want, got in zip(expected.rows.get(table, (0, 0, 0)), actual.rows.get(table, (0, 0, 0)))
+    )
+
+
+def rehearse(copy: str, change: str, warnings: list[dict] = ()) -> tuple[Effect, str]:
     """Run the change on a copy and return its effect and a readable report."""
     with psycopg.connect(copy, options="-c statement_timeout=60s") as conn:
         links = conn.execute(LINKS).fetchall()
@@ -95,11 +108,17 @@ def rehearse(copy: str, change: str) -> tuple[Effect, str]:
         conn.execute("CREATE SCHEMA undo_before")
         for table, oid in saved.items():
             conn.execute(f'CREATE TABLE undo_before."{oid}" AS SELECT * FROM ONLY {table}')
+        for number, rule in enumerate(warnings):
+            key = primary_key(conn, rule["table"]) if rule["table"] in saved else None
+            if not key:
+                raise UndoError(f"the warning \"{rule['message']}\" needs a table with a primary key, like public.users")
+            conn.execute(sql.SQL("CREATE TABLE undo_before.{} AS SELECT {} FROM {} WHERE ({})").format(
+                sql.Identifier(f"warning {number}"), columns(key), sql.SQL(rule["table"]), sql.SQL(rule["where"])))
         conn.commit()
 
         conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
         effect = run_and_measure(conn, change)
-        report = _report(conn, effect, links, saved)
+        report = _report(conn, effect, links, saved, _warn(conn, effect, saved, warnings))
         conn.rollback()
     return effect, report
 
@@ -122,8 +141,8 @@ def _count(conn) -> dict[str, int]:
     return {name: conn.execute(f"SELECT count(*) FROM ONLY {name}").fetchone()[0] for name, _ in tables}
 
 
-def _risk(effect: Effect) -> tuple[str, list[str]]:
-    high = []
+def _risk(effect: Effect, warned: list[str]) -> tuple[str, list[str]]:
+    high = list(warned)
     if effect.removed:
         high.append("something is removed from the database structure")
     if sum(deleted > 0 for _, _, deleted in effect.rows.values()) > 1:
@@ -141,8 +160,8 @@ def _risk(effect: Effect) -> tuple[str, list[str]]:
     return "LOW", ["it only adds things"]
 
 
-def _report(conn, effect: Effect, links, saved: dict[str, int]) -> str:
-    risk, reasons = _risk(effect)
+def _report(conn, effect: Effect, links, saved: dict[str, int], warned: list[str]) -> str:
+    risk, reasons = _risk(effect, warned)
     lines = [f"RISK: {risk} ({'; '.join(reasons)})", "", "What happened on the copy:", summary(effect)]
 
     deleted = {table for table, (_, _, count) in effect.rows.items() if count}
@@ -165,18 +184,51 @@ def _report(conn, effect: Effect, links, saved: dict[str, int]) -> str:
     return "\n".join(lines)
 
 
-def _examples(conn, table: str, oid: int) -> list[str]:
-    key = [row[0] for row in conn.execute(
+def primary_key(conn, table: str) -> list[str]:
+    return [row[0] for row in conn.execute(
         "SELECT attname FROM pg_index JOIN pg_attribute ON attrelid = indrelid AND attnum = ANY (indkey)"
-        " WHERE indisprimary AND indrelid = %s", [oid])]
+        " WHERE indisprimary AND indrelid = %s::regclass ORDER BY attnum", [table])]
+
+
+def columns(names: list[str], table: str = "") -> sql.Composed:
+    return sql.SQL(", ").join(sql.SQL(table) + sql.Identifier(name) for name in names)
+
+
+def same_key(key: list[str], left: str, right: str) -> sql.Composed:
+    return sql.SQL(" AND ").join(sql.SQL("{0}.{2} = {1}.{2}").format(sql.SQL(left), sql.SQL(right), sql.Identifier(k)) for k in key)
+
+
+def _changed(table: str, oid: int, key: list[str]) -> sql.Composed:
+    """Rows of a table that the change edited or deleted: b is the row before, a is the row after."""
+    return sql.SQL(
+        "FROM undo_before.{} b LEFT JOIN ONLY {} a ON {} WHERE (a.ctid IS NULL OR to_jsonb(b) <> to_jsonb(a))"
+    ).format(sql.Identifier(str(oid)), sql.SQL(table), same_key(key, "b", "a"))
+
+
+def _warn(conn, effect: Effect, saved: dict[str, int], warnings: list[dict]) -> list[str]:
+    warned = []
+    for number, rule in enumerate(warnings):
+        table, noted = rule["table"], sql.Identifier(f"warning {number}")
+        key = primary_key(conn, table) if f"table {table}" not in effect.removed else None
+        if not key:  # the table or its key was dropped, which affects every row
+            query = sql.SQL("SELECT count(*) FROM undo_before.{}").format(noted)
+        elif any(effect.rows.get(table, (0, 0, 0))[1:]):
+            query = sql.SQL("SELECT count(*) {} AND EXISTS (SELECT FROM undo_before.{} w WHERE {})").format(
+                _changed(table, saved[table], key), noted, same_key(key, "w", "b"))
+        else:
+            continue
+        count = conn.execute(query).fetchone()[0]
+        if count:
+            warned.append(f"{rule['message']}: {count:,} rows in {table}")
+    return warned
+
+
+def _examples(conn, table: str, oid: int) -> list[str]:
+    key = primary_key(conn, table)
     if not key:
         return []
-    match = sql.SQL(" AND ").join(sql.SQL("b.{0} = a.{0}").format(sql.Identifier(k)) for k in key)
-    order = sql.SQL(", ").join(sql.SQL("b.{}").format(sql.Identifier(k)) for k in key)
-    pairs = conn.execute(sql.SQL(
-        'SELECT to_jsonb(b), to_jsonb(a) FROM undo_before.{} b LEFT JOIN ONLY {} a ON {}'
-        " WHERE a.ctid IS NULL OR to_jsonb(b) <> to_jsonb(a) ORDER BY {} LIMIT 3"
-    ).format(sql.Identifier(str(oid)), sql.SQL(table), match, order)).fetchall()
+    pairs = conn.execute(sql.SQL("SELECT to_jsonb(b), to_jsonb(a) {} ORDER BY {} LIMIT 3").format(
+        _changed(table, oid, key), columns(key, "b."))).fetchall()
 
     lines = []
     for old, new in pairs:

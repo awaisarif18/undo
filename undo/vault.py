@@ -13,12 +13,12 @@ from undo.sandbox import UndoError
 PROFILE = "undo-vault"
 
 
-def lock_in_vault(backup: Path) -> str | None:
+def lock_in_vault(backup: Path, database: str) -> str | None:
     """Upload a backup and confirm it is locked. Returns None if no vault is set up."""
     bucket = os.environ.get("UNDO_VAULT_BUCKET")
     if not bucket:
         return None
-    key = f"backups/{datetime.now(timezone.utc):%Y-%m-%dT%H%M%SZ}-{backup.name}"
+    key = f"backups/{database}/{datetime.now(timezone.utc):%Y-%m-%dT%H%M%SZ}-{backup.name}"
     try:
         s3 = boto3.Session(profile_name=PROFILE).client("s3")
         with backup.open("rb") as body:

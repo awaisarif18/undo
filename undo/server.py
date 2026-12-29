@@ -1,32 +1,28 @@
 """Undo's MCP server: rehearse a database change, then apply it once the user approves."""
 
-import os
 import secrets
+from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 import psycopg
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from undo.approval import Rehearsal, ask_user
-from undo.measure import rehearse, run_and_measure, summary
-from undo.sandbox import UndoError, copy_of
+from undo import databases, history
+from undo.approval import Request, open_page
+from undo.databases import Database
+from undo.measure import Effect, close_enough, rehearse, run_and_measure, summary
+from undo.recover import backup_path, compare, find_backup
+from undo.sandbox import UndoError, copy_of, restore_as_new
 from undo.vault import lock_in_vault
 
-BACKUPS = Path.home() / ".undo" / "backups"
-
 mcp = MCPServer("Undo", instructions=(
-    "Use Undo for every change to the user's Postgres database. Rehearse first, explain the report"
+    "Use Undo for every change to the user's Postgres databases. Rehearse first, explain the report"
     " in plain language, and call apply_change only if the user wants to go ahead."
+    " If data was lost by mistake, use list_backups, then restore_lost_rows or recover."
 ))
-rehearsals: dict[str, Rehearsal] = {}
-
-
-def _live() -> str:
-    url = os.environ.get("UNDO_DATABASE_URL")
-    if not url:
-        raise ToolError("UNDO_DATABASE_URL is not set.")
-    return url
+requests: dict[str, Request] = {}
 
 
 def _explain(error: Exception) -> str:
@@ -35,69 +31,143 @@ def _explain(error: Exception) -> str:
     return message or str(error)
 
 
-@mcp.tool()
-def rehearse_change(sql: str, reason: str) -> str:
-    """Run SQL on a temporary copy of the database and report what it would really do.
-
-    The live database is not changed. `reason` is shown to the user when they are asked to approve.
-    """
-    live, rehearsal_id = _live(), secrets.token_hex(4)
-    backup = BACKUPS / f"{rehearsal_id}.dump"
+def _load(name: str) -> Database:
     try:
-        with copy_of(live, backup) as copy:
-            effect, report = rehearse(copy, sql)
+        return databases.load(name)
+    except UndoError as error:
+        raise ToolError(str(error))
+
+
+def _rehearse(database: Database, sql: str, reason: str, detail: str) -> str:
+    request_id = secrets.token_hex(4)
+    backup = backup_path(database.name, request_id)
+    try:
+        with copy_of(database.read_url, backup) as copy:
+            effect, report = rehearse(copy, sql, database.warnings)
     except (UndoError, psycopg.Error) as error:
         backup.unlink(missing_ok=True)
         raise ToolError(f"The rehearsal failed and nothing was changed: {_explain(error)}")
-    info = psycopg.conninfo.conninfo_to_dict(live)
-    database = f"{info.get('dbname', '')} on {info.get('host', '')}"
-    rehearsals[rehearsal_id] = Rehearsal(database, sql, reason, effect, report, backup)
-    return f"Rehearsal ID: {rehearsal_id}\n{report}\n\nThe live database has not been changed."
+    run = partial(_apply, database, sql, effect, backup)
+    requests[request_id] = Request(request_id, database, reason, detail, report, run)
+    history.record("rehearsed", database.name, request_id, reason=reason, sql=history.hide_text(detail),
+                   risk=report.split("\n", 1)[0], rows=effect.rows)
+    return f"Rehearsal ID: {request_id}\n{report}\n\nThe live database has not been changed."
+
+
+def _apply(database: Database, sql: str, expected: Effect, backup: Path, login: str) -> tuple[str, str]:
+    saved_in = f"Backup from before the change: {backup}"
+    locked = lock_in_vault(backup, database.name)
+    if locked:
+        saved_in += f"\nLocked copy: {locked}"
+    with psycopg.connect(login, connect_timeout=10, options="-c lock_timeout=5s -c statement_timeout=60s") as conn:
+        conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        if not conn.execute("SELECT pg_try_advisory_xact_lock(hashtext('undo'))").fetchone()[0]:
+            raise UndoError("another Undo change is running")
+        effect = run_and_measure(conn, sql)
+        if not close_enough(expected, effect, database.tolerance_percent):
+            conn.rollback()
+            return "cancelled", (
+                "CANCELLED. The live result didn't match the rehearsal, so nothing was changed.\n"
+                f"Expected:\n{summary(expected)}\nGot:\n{summary(effect)}\nRehearse again."
+            )
+        try:
+            conn.commit()
+        except psycopg.OperationalError:
+            return "unknown", f"UNKNOWN. The connection failed while saving. Check the database. {saved_in}"
+    return "saved", f"SAVED. The live result matched the rehearsal.\n{summary(effect)}\n{saved_in}"
 
 
 @mcp.tool()
-def apply_change(rehearsal_id: str) -> str:
-    """Apply a rehearsed change to the live database.
+def rehearse_change(sql: str, reason: str, database: str = "") -> str:
+    """Run SQL on a temporary copy of the database and report what it would really do.
+
+    The live database is not changed. `reason` is shown to the user when they are asked to approve.
+    `database` is needed only if several are set up.
+    """
+    return _rehearse(_load(database), sql, reason, detail=sql)
+
+
+@mcp.tool()
+def apply_change(request_id: str) -> str:
+    """Carry out a rehearsed change or a prepared recovery, using its ID.
 
     The first call opens an approval page in the user's browser. Call again after they approve.
     """
-    rehearsal = rehearsals.get(rehearsal_id)
-    if not rehearsal:
-        raise ToolError("Unknown rehearsal ID. Rehearse the change first.")
-    if rehearsal.expired():
-        raise ToolError("This rehearsal has expired. Rehearse the change again.")
-    if rehearsal.status == "waiting":
-        ask_user(rehearsal)
+    request = requests.get(request_id)
+    if not request:
+        raise ToolError("Unknown ID. Rehearse the change first.")
+    if request.expired():
+        request.login = ""
+        raise ToolError("This request has expired. Rehearse the change again.")
+    if request.status == "waiting":
+        open_page(request.secret, request)
         return "Waiting for approval. The page is open in the user's browser. Ask them to decide there."
-    if not rehearsal.move("approved", "used"):
-        raise ToolError(f"This change can't be applied: it is already {rehearsal.status}.")
+    if not request.move("approved", "used"):
+        raise ToolError(f"This can't be applied: it is already {request.status}.")
 
-    backup = f"Backup from before the change: {rehearsal.backup}"
-    committing = False
+    login, request.login = request.login, ""
     try:
-        locked = lock_in_vault(rehearsal.backup)
-        if locked:
-            backup += f"\nLocked copy: {locked}"
-        with psycopg.connect(
-            _live(), connect_timeout=10, options="-c lock_timeout=5s -c statement_timeout=60s"
-        ) as conn:
-            conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
-            if not conn.execute("SELECT pg_try_advisory_xact_lock(hashtext('undo'))").fetchone()[0]:
-                raise UndoError("another Undo change is running")
-            effect = run_and_measure(conn, rehearsal.sql)
-            if effect != rehearsal.effect:
-                conn.rollback()
-                return (
-                    "CANCELLED. The live result didn't match the rehearsal, so nothing was changed.\n"
-                    f"Expected:\n{summary(rehearsal.effect)}\nGot:\n{summary(effect)}\nRehearse again."
-                )
-            committing = True
-            conn.commit()
+        event, message = request.run(login)
     except (UndoError, OSError, psycopg.Error) as error:
-        if committing and isinstance(error, psycopg.OperationalError):
-            raise ToolError(f"UNKNOWN. The connection failed while saving. Check the database. {backup}")
-        raise ToolError(f"FAILED. Nothing was changed: {_explain(error)}")
-    return f"SAVED. The live result matched the rehearsal exactly.\n{summary(effect)}\n{backup}"
+        event, message = "failed", f"FAILED. Nothing was changed: {_explain(error)}"
+    history.record(event, request.database.name, request.id)
+    if event in ("failed", "unknown"):
+        raise ToolError(message)
+    return message
+
+
+@mcp.tool()
+def list_backups(database: str = "") -> str:
+    """List the backups on this computer, newest first. Every successful rehearsal makes one."""
+    name = _load(database).name
+    files = sorted(backup_path(name, "x").parent.glob("*.dump"), key=lambda file: file.stat().st_mtime, reverse=True)
+    lines = [f"{file.stem}  {datetime.fromtimestamp(file.stat().st_mtime):%Y-%m-%d %H:%M}  {file.stat().st_size / 1024:,.0f} KB"
+             for file in files]
+    return "\n".join(lines) or f"There are no backups for {name} on this computer."
+
+
+@mcp.tool()
+def recover(backup_id: str, reason: str, database: str = "") -> str:
+    """Prepare to restore a whole backup into a new database next to the live one, which is not changed.
+
+    Reports what the backup lacks. Then call apply_change with the returned ID.
+    """
+    chosen = _load(database)
+    request_id = secrets.token_hex(4)
+    new_name = f"{chosen.description.split(' on ')[0][:40]}_recovered_{request_id}"
+    try:
+        backup = find_backup(chosen.name, backup_id)
+        report = compare(chosen, backup).report()
+    except (UndoError, psycopg.Error) as error:
+        raise ToolError(f"The backup could not be checked: {_explain(error)}")
+
+    def run(login: str) -> tuple[str, str]:
+        restore_as_new(login, backup, new_name)
+        return "recovered", f"RECOVERED into the new database {new_name}. The live database was not changed."
+
+    detail = f"Restore backup {backup_id} into a new database named {new_name}.\nThe live database is not changed."
+    requests[request_id] = Request(request_id, chosen, reason, detail, report, run)
+    history.record("recovery prepared", chosen.name, request_id, reason=reason, backup=backup_id)
+    return f"Recovery ID: {request_id}\n{detail}\n{report}"
+
+
+@mcp.tool()
+def restore_lost_rows(backup_id: str, reason: str, database: str = "") -> str:
+    """Rehearse putting back rows that are in a backup but missing from the live database.
+
+    Newer data is kept. Rows that still exist are left as they are, even if they were edited.
+    Then call apply_change with the returned ID.
+    """
+    chosen = _load(database)
+    try:
+        found = compare(chosen, find_backup(chosen.name, backup_id), build_inserts=True)
+    except (UndoError, psycopg.Error) as error:
+        raise ToolError(f"The backup could not be compared: {_explain(error)}")
+    if not found.inserts:
+        raise ToolError(f"No rows are missing. {found.report()}")
+    detail = f"Put back rows from backup {backup_id} that are missing from the live database:\n" + "\n".join(
+        f"  {table}: {found.lost[table]:,} rows" for table in found.inserts)
+    return _rehearse(chosen, ";\n".join(found.inserts.values()), reason, detail)
 
 
 def main() -> None:

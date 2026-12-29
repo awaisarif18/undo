@@ -1,7 +1,7 @@
 # Undo Vault: locked backups in AWS
 
-Your computer adds backups to an S3 bucket that locks each one for 7 days. Once a day, AWS restores the newest backup and
-emails you if it is missing, broken or more than 26 hours old.
+Your computer adds backups to an S3 bucket that locks each one for 7 days. Once a day, AWS restores the newest backup of
+each database and emails you if any is broken or more than 26 hours old.
 
 > **Don't sign in to AWS as an administrator on the command line of the computer your AI agent uses.** The agent could
 > use that login to weaken the vault. Do the setup on the AWS website.
@@ -55,20 +55,20 @@ From the project folder, confirm the key can only add backups:
 uv run python aws/check_key.py
 ```
 
-Make a backup (needs `UNDO_DATABASE_URL`; this is the demo shop):
+Back up every database you set up with `undo-mcp add`:
 
 ```powershell
-$env:UNDO_DATABASE_URL = "postgresql://postgres:demo@127.0.0.1:5433/shop"; uv run python -m undo.backup
+uv run undo-mcp backup
 ```
 
-Then open **CodeBuild →** the project from Outputs **→ Start build**. Its log should end with `OK: restored 4 tables`.
+Then open **CodeBuild →** the project from Outputs **→ Start build**. Its log should end with a line like
+`OK shop: restored 4 tables` for each database.
 
 From now on, Undo refuses to apply a change unless its backup is locked in the vault first.
 
 ## 5. Back up every day
 
-Save `UNDO_DATABASE_URL` as a user variable, as in step 3. Then schedule a backup for 1 pm, from the project folder. It
-catches up later if the computer was off, and also runs on battery:
+From the project folder, schedule a backup of every database for 1 pm. It catches up later if the computer was off, and also runs on battery:
 
 ```powershell
 $action = New-ScheduledTaskAction -Execute "$PWD\.venv\Scripts\python.exe" -Argument "-m undo.backup" -WorkingDirectory "$PWD"
@@ -88,14 +88,20 @@ If the computer is off all day, you get an alert email. That is intended.
 When everything works, open **CloudFormation → undo-vault → Update**, keep the template, and change `LockMode` to
 `COMPLIANCE`. New backups then can't be deleted by anyone, including you, until their lock ends.
 
+## Update an older vault
+
+Vaults made before backups were stored per database need the new template. First run `uv run undo-mcp backup`. Then open
+**CloudFormation → undo-vault → Update**, replace the template with the new `vault.yaml`, and keep all the settings.
+
 ## Recover
 
-1. On the AWS website, open the bucket and turn on **Show versions**. If the newest backup looks wrong, use an older one.
-2. Download it, then follow "Restore a backup" in the [main README](../README.md#restore-a-backup).
+1. On the AWS website, open the bucket, then `backups` and the database's folder, and turn on **Show versions**. If the newest backup looks wrong, use an older one.
+2. Download it, then restore the file as shown in [Get data back](../README.md#get-data-back).
 
 ## Limits
 
 - An agent can stop new backups or add junk ones. It can't remove locked ones, and the daily test should alert you.
 - The daily test proves that a backup restores and has tables, not that its data is right.
 - If the daily test itself never starts, there is no alert. Look at CodeBuild now and then.
+- A database with no new backup for 7 days is treated as removed and stops causing alerts.
 - Deleting the CloudFormation stack keeps the bucket and its backups.
