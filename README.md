@@ -63,3 +63,7 @@ uv run pytest
 - Databases using extensions missing from the standard Postgres image can't be rehearsed.
 - Sequence numbers and outside effects, such as emails, can't be undone.
 - Restarting your AI app cancels pending approvals. Rehearse again.
+
+## License
+
+[MIT](LICENSE)
