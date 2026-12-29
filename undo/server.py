@@ -11,6 +11,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from undo.approval import Rehearsal, ask_user
 from undo.measure import rehearse, run_and_measure, summary
 from undo.sandbox import UndoError, copy_of
+from undo.vault import lock_in_vault
 
 BACKUPS = Path(__file__).parent.parent / ".undo" / "backups"
 
@@ -74,6 +75,9 @@ def apply_change(rehearsal_id: str) -> str:
     backup = f"Backup from before the change: {rehearsal.backup}"
     committing = False
     try:
+        locked = lock_in_vault(rehearsal.backup)
+        if locked:
+            backup += f"\nLocked copy: {locked}"
         with psycopg.connect(
             _live(), connect_timeout=10, options="-c lock_timeout=5s -c statement_timeout=60s"
         ) as conn:
@@ -89,7 +93,7 @@ def apply_change(rehearsal_id: str) -> str:
                 )
             committing = True
             conn.commit()
-    except (UndoError, psycopg.Error) as error:
+    except (UndoError, OSError, psycopg.Error) as error:
         if committing and isinstance(error, psycopg.OperationalError):
             raise ToolError(f"UNKNOWN. The connection failed while saving. Check the database. {backup}")
         raise ToolError(f"FAILED. Nothing was changed: {_explain(error)}")

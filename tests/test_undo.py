@@ -1,6 +1,7 @@
 """End-to-end tests against disposable Postgres containers. Docker must be running."""
 
 import re
+from datetime import datetime, timedelta, timezone
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -11,7 +12,7 @@ import pytest
 from mcp import Client
 from psycopg.conninfo import make_conninfo
 
-from undo import approval, server
+from undo import approval, server, vault
 from undo.sandbox import docker, temporary_postgres
 
 SHOP = (Path(__file__).parent.parent / "demo" / "shop.sql").read_text()
@@ -39,6 +40,7 @@ def live(postgres, monkeypatch, tmp_path):
         conn.execute("CREATE DATABASE live TEMPLATE shop")
     url = make_conninfo(admin, dbname="live")
     monkeypatch.setenv("UNDO_DATABASE_URL", url)
+    monkeypatch.delenv("UNDO_VAULT_BUCKET", raising=False)
     monkeypatch.setattr(server, "BACKUPS", tmp_path)
     return url
 
@@ -172,3 +174,29 @@ def test_backup_restores_into_a_new_database(postgres, live):
     docker("exec", name, "createdb", "-U", "postgres", "recovered")
     docker("exec", name, "pg_restore", "-U", "postgres", "--no-owner", "-d", "recovered", "/tmp/restore.dump")
     assert query(make_conninfo(admin, dbname="recovered"), FINGERPRINT) == query(live, FINGERPRINT)
+
+
+@pytest.mark.parametrize("locked_for, saved", [(7, True), (-1, False), (None, False)],
+                         ids=["locked", "not locked", "upload refused"])
+def test_change_is_applied_only_with_a_locked_backup(live, pages, monkeypatch, locked_for, saved):
+    class FakeS3:
+        def __init__(self, **_): pass
+        def client(self, _): return self
+
+        def put_object(self, Body, **_):
+            assert Body.read(5) == b"PGDMP"
+            if locked_for is None:
+                raise vault.ClientError({"Error": {"Code": "AccessDenied"}}, "PutObject")
+            return {"VersionId": "1"}
+
+        def get_object_retention(self, **_):
+            return {"Retention": {"RetainUntilDate": datetime.now(timezone.utc) + timedelta(days=locked_for)}}
+
+    monkeypatch.setenv("UNDO_VAULT_BUCKET", "vault")
+    monkeypatch.setattr(vault.boto3, "Session", FakeS3)
+    rehearsal_id, _ = rehearse("DELETE FROM payments")
+    call("apply_change", rehearsal_id=rehearsal_id)
+    decide(pages[0], "approved")
+    failed, text = call("apply_change", rehearsal_id=rehearsal_id)
+    assert failed != saved and ("Locked copy: s3://vault/backups/" in text) == saved
+    assert query(live, "SELECT count(*) FROM payments") == ((0,) if saved else (3000,))

@@ -1,0 +1,227 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Undo Vault. Locked database backups, a daily restore test and email alerts.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    AllowedPattern: "[^@ ]+@[^@ ]+"
+    Description: Where to send alerts. AWS emails a link that you must confirm.
+  LockMode:
+    Type: String
+    Default: GOVERNANCE
+    AllowedValues: [GOVERNANCE, COMPLIANCE]
+    Description: Start with GOVERNANCE. COMPLIANCE cannot be undone for backups made while it is on.
+  LockDays:
+    Type: Number
+    Default: 7
+    MinValue: 1
+    MaxValue: 29
+  PostgresVersion:
+    Type: Number
+    Default: 18
+    Description: Used for the restore test. Must be the same as or newer than your database.
+
+Resources:
+  Bucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      ObjectLockEnabled: true
+      ObjectLockConfiguration:
+        ObjectLockEnabled: Enabled
+        Rule:
+          DefaultRetention:
+            Mode: !Ref LockMode
+            Days: !Ref LockDays
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: remove-old-backups
+            Status: Enabled
+            ExpirationInDays: 30
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Bucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt Bucket.Arn, !Sub "${Bucket.Arn}/*"]
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  # The only identity whose key goes on your computer. It can't read, delete or unlock backups.
+  Uploader:
+    Type: AWS::IAM::User
+    Properties:
+      Policies:
+        - PolicyName: add-backups-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObjectRetention]
+                Resource: !Sub "${Bucket.Arn}/backups/*"
+
+  Alerts:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  AlertsPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref Alerts]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref Alerts
+
+  RestoreTestRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: read-backups
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Bucket.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${Bucket.Arn}/backups/*"
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/*"
+
+  RestoreTest:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Description: Restores the newest backup and fails if it is broken or too old.
+      ServiceRole: !GetAtt RestoreTestRole.Arn
+      TimeoutInMinutes: 15
+      Artifacts:
+        Type: NO_ARTIFACTS
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        PrivilegedMode: true # needed to run Docker
+        EnvironmentVariables:
+          - Name: BUCKET
+            Value: !Ref Bucket
+          - Name: IMAGE
+            Value: !Sub "public.ecr.aws/docker/library/postgres:${PostgresVersion}"
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: |
+          version: 0.2
+          env:
+            shell: bash
+          phases:
+            build:
+              commands:
+                - |
+                  set -euo pipefail
+                  read -r KEY MODIFIED <<< "$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix backups/ \
+                    --query 'sort_by((Contents || `[]`)[?ends_with(Key, `".dump"`)], &LastModified)[-1].[Key, LastModified]' --output text)"
+                  if [ "$KEY" = None ]; then echo "FAILED: there are no backups"; exit 1; fi
+                  AGE=$(( ($(date +%s) - $(date -d "$MODIFIED" +%s)) / 3600 ))
+                  echo "Newest backup: $KEY ($AGE hours old)"
+                  if [ "$AGE" -ge 26 ]; then echo "FAILED: the newest backup is too old"; exit 1; fi
+                  aws s3 cp --only-show-errors "s3://$BUCKET/$KEY" backup.dump
+                  # No network: the backup came from outside, so don't let it reach anything.
+                  docker run -d --name db --network none -e POSTGRES_HOST_AUTH_METHOD=trust "$IMAGE" > /dev/null
+                  for i in $(seq 60); do docker exec db pg_isready -q -h 127.0.0.1 && break; sleep 1; done
+                  docker cp backup.dump db:/tmp/backup.dump
+                  docker exec db pg_restore --exit-on-error --no-owner --no-acl -U postgres -d postgres /tmp/backup.dump
+                  TABLES=$(docker exec db psql -U postgres -Atc "SELECT count(*) FROM pg_stat_user_tables")
+                  if [ "$TABLES" -eq 0 ]; then echo "FAILED: the backup is empty"; exit 1; fi
+                  echo "OK: restored $TABLES tables"
+
+  ScheduleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: start-restore-test
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: codebuild:StartBuild
+                Resource: !GetAtt RestoreTest.Arn
+
+  DailyRestoreTest:
+    Type: AWS::Events::Rule
+    Properties:
+      ScheduleExpression: rate(1 day)
+      Targets:
+        - Id: restore-test
+          Arn: !GetAtt RestoreTest.Arn
+          RoleArn: !GetAtt ScheduleRole.Arn
+
+  RestoreTestFailed:
+    Type: AWS::Events::Rule
+    Properties:
+      EventPattern:
+        source: [aws.codebuild]
+        detail-type: [CodeBuild Build State Change]
+        detail:
+          project-name: [!Ref RestoreTest]
+          build-status: [FAILED, FAULT, STOPPED, TIMED_OUT]
+      Targets:
+        - Id: email
+          Arn: !Ref Alerts
+          InputTransformer:
+            InputPathsMap:
+              log: $.detail.additional-information.logs.deep-link
+            InputTemplate: >-
+              "Undo Vault: today's restore test failed. Your newest backup is missing, too old or broken. Details: <log>"
+
+Outputs:
+  BucketName:
+    Description: Use this as UNDO_VAULT_BUCKET
+    Value: !Ref Bucket
+  UploaderName:
+    Description: Create an access key for this user
+    Value: !Ref Uploader
+  RestoreTestName:
+    Description: Start this CodeBuild project to test a restore now
+    Value: !Ref RestoreTest

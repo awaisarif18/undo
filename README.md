@@ -46,6 +46,11 @@ docker compose exec shop pg_restore -U postgres --no-owner -d recovered /tmp/bac
 
 Backups contain your real data and are never deleted automatically. Remove old ones yourself.
 
+## Locked backups in AWS (optional)
+
+Backups on your computer can be deleted along with everything else. The [Undo Vault](aws/README.md) keeps copies in AWS
+that this computer can't delete, and tests one every day.
+
 ## Tests
 
 ```powershell
@@ -56,7 +61,7 @@ uv run pytest
 
 - **Approval on the same computer isn't a hard wall.** An agent that can run commands runs as you, so it could find the
   database password and skip Undo. This version protects against mistakes, not a determined agent.
-- Backups are ordinary files, so they can be deleted. Permissions (`GRANT`) aren't included in them.
+- Without the AWS vault, backups are ordinary files that can be deleted. Permissions (`GRANT`) aren't included in them.
 - Matching compares row counts and structure, not every row. On a busy table, changes may be cancelled often.
 - Undo can't see changes to permissions. If that is all the SQL does, the report says it saw no effect.
 - Reports hide text but show numbers, so numeric private data (such as salaries) reaches the AI.
