@@ -156,6 +156,7 @@ def restore_lost_rows(backup_id: str, reason: str, database: str = "") -> str:
     """Rehearse putting back rows that are in a backup but missing from the live database.
 
     Newer data is kept. Rows that still exist are left as they are, even if they were edited.
+    A table that no longer exists can't be filled. Use recover for that.
     Then call apply_change with the returned ID.
     """
     chosen = _load(database)
@@ -163,11 +164,15 @@ def restore_lost_rows(backup_id: str, reason: str, database: str = "") -> str:
         found = compare(chosen, find_backup(chosen.name, backup_id), build_inserts=True)
     except (UndoError, psycopg.Error) as error:
         raise ToolError(f"The backup could not be compared: {_explain(error)}")
+    note = ""  # for the agent and for the approval page
+    if found.gone:
+        note = "\n".join(["\n\nThis can't bring back whole tables:", *found.gone_tables(),
+                          "Use recover to restore the whole backup into a new database."])
     if not found.inserts:
-        raise ToolError(f"No rows are missing. {found.report()}")
+        raise ToolError(note.strip() or f"No rows are missing. {found.report()}")
     detail = f"Put back rows from backup {backup_id} that are missing from the live database:\n" + "\n".join(
         f"  {table}: {found.lost[table]:,} rows" for table in found.inserts)
-    return _rehearse(chosen, ";\n".join(found.inserts.values()), reason, detail)
+    return _rehearse(chosen, ";\n".join(found.inserts.values()), reason, detail + note) + note
 
 
 def main() -> None:

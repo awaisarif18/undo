@@ -31,11 +31,16 @@ def find_backup(database: str, backup_id: str) -> Path:
 class Difference:
     lost: dict[str, int] = field(default_factory=dict)  # rows in the backup that are missing live
     newer: dict[str, int] = field(default_factory=dict)  # rows live that aren't in the backup
+    gone: dict[str, int] = field(default_factory=dict)  # tables in the backup that don't exist live, with their rows
     skipped: list[str] = field(default_factory=list)
     inserts: dict[str, str] = field(default_factory=dict)  # SQL that puts the lost rows back
 
+    def gone_tables(self) -> list[str]:
+        return [f"  {table}: the whole table is missing from the live database ({count:,} rows in this backup)" for table, count in self.gone.items()]
+
     def report(self) -> str:
-        lines = [f"  {table}: {count:,} rows added since this backup are not in it" for table, count in self.newer.items()]
+        lines = self.gone_tables()
+        lines += [f"  {table}: {count:,} rows added since this backup are not in it" for table, count in self.newer.items()]
         lines += [f"  {table}: {count:,} rows in this backup are missing from the live database" for table, count in self.lost.items()]
         lines += [f"  {table}: not compared, because it has no matching primary key" for table in self.skipped]
         return "\n".join(["Compared with the live database:", *lines] if lines else ["The same rows exist in both."])
@@ -50,6 +55,8 @@ def compare(database: Database, backup: Path, build_inserts: bool = False) -> Di
         psycopg.connect(database.read_url, connect_timeout=10) as new,
     ):
         old_tables, new_tables = (dict(conn.execute(TABLES).fetchall()) for conn in (old, new))
+        for table in sorted(old_tables.keys() - new_tables.keys()):
+            found.gone[table] = old.execute(sql.SQL("SELECT count(*) FROM ONLY {}").format(sql.SQL(table))).fetchone()[0]
         for table in sorted(old_tables.keys() & new_tables.keys()):
             key = primary_key(old, table)
             if not key or key != primary_key(new, table):

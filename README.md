@@ -91,7 +91,7 @@ Each successful rehearsal saves a backup that has already been restored once, so
 - *"Recover the whole backup."* After you approve, it goes into a **new** database. The live one isn't touched.
 
 Putting rows back needs tables with a primary key, handles up to 100,000 rows, and doesn't reverse edits to rows that still
-exist. For those, recover the whole backup and copy what you need.
+exist or bring back a dropped table. For those, recover the whole backup and copy what you need.
 
 To restore a backup file yourself, for example one downloaded from AWS:
 

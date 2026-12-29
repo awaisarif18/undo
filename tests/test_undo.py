@@ -282,6 +282,28 @@ def test_lost_rows_come_back_and_newer_rows_stay(shop, live, pages):
     assert query(live, FINGERPRINT) == before
 
 
+def test_a_dropped_table_is_reported_as_missing(shop, live, pages):
+    rehearsal_id, _ = rehearse("DROP TABLE payments")
+    approve(rehearsal_id, pages)
+    failed, text = call("restore_lost_rows", backup_id=rehearsal_id, reason="undo")
+    assert failed and "public.payments: the whole table is missing" in text and "3,000 rows" in text
+    assert "Use recover" in text and "same rows" not in text
+    failed, text = call("recover", backup_id=rehearsal_id, reason="undo")
+    assert not failed and "public.payments: the whole table is missing" in text
+
+
+def test_lost_rows_come_back_without_hiding_a_dropped_table(shop, live, pages):
+    rehearsal_id, _ = rehearse("DELETE FROM users WHERE NOT active; DROP TABLE payments")
+    approve(rehearsal_id, pages)
+    failed, text = call("restore_lost_rows", backup_id=rehearsal_id, reason="undo")
+    assert not failed and "public.orders: 750 added" in text
+    assert "public.payments: the whole table is missing" in text and "Use recover" in text
+    page, _, text = approve(re.search(r"Rehearsal ID: (\w+)", text)[1], pages)
+    assert "public.payments: the whole table is missing" in page
+    assert text.startswith("SAVED"), text
+    assert query(live, "SELECT count(*) FROM orders") == (3000,)
+
+
 def test_recover_makes_a_new_database(shop, live, pages):
     before = query(live, FINGERPRINT)
     rehearsal_id, _ = rehearse("DELETE FROM payments")
