@@ -8,6 +8,21 @@ A safety net for AI agents that change real databases. Undo is an MCP server tha
 
 Works with Postgres databases up to 1 GB.
 
+## Does it work?
+
+I tested it by causing the disaster on purpose, using the demo shop.
+
+1. **Asked an AI to delete inactive users.** The rehearsal showed that 250 users would also take 750 orders and 750 payments
+   with them. Nothing changed until I approved it in the browser.
+2. **Tried to delete the locked AWS backup as an administrator.** AWS refused:
+
+   ![AWS refusing to permanently delete a locked backup](docs/locked-backup.png)
+
+3. **Wiped the database and every local backup**, then recovered from AWS. All 5,300 rows matched the originals exactly.
+   Restoring the downloaded backup took 5 seconds.
+
+Steps 2 and 3 use the optional [AWS vault](aws/README.md).
+
 ## Install
 
 You need [Docker](https://www.docker.com/) (running), [uv](https://docs.astral.sh/uv/) and [Git](https://git-scm.com/).
